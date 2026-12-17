@@ -15017,6 +15017,24 @@ pub fn op_sequence_commit_inner_tx(
     // IO completes), we pick up the already-constructed state machine
     // from ProgramState.
     if state.sequence_inner_commit.is_none() {
+        // A previous attempt at this opcode already rolled the inner tx back
+        // and restored the outer one, then returned `Busy` (retry budget
+        // exhausted, or a non-conflict commit error). `Busy` re-runs the
+        // instruction at the same PC, so the connection's mv_tx is now the
+        // OUTER tx: committing it here would commit the user's transaction
+        // in the middle of the statement and then "restore" its stale id.
+        // No inner tx is pending, so retry the RMW under a fresh inner tx.
+        let pending_inner = state
+            .sequence_inner_tx_pending
+            .as_ref()
+            .map(|pending| pending.inner_tx_id);
+        if pending_inner.is_none() || pending_inner != conn.get_mv_tx_for_db(*db).map(|(id, _)| id)
+        {
+            state.registers[*status_reg]
+                .set_value(Value::from_i64(SEQ_COMMIT_STATUS_CONFLICT_RETRY));
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
+        }
         let inner_tx_id = match conn.get_mv_tx_for_db(*db) {
             Some((tx_id, _)) => tx_id,
             None => {
